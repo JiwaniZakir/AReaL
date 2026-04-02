@@ -2,12 +2,10 @@ import sys
 
 from areal.api.alloc_mode import ModelAllocation
 from areal.api.cli_args import GRPOConfig, SGLangConfig, load_expr_config, vLLMConfig
-from areal.dataset import get_custom_dataset
 from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.infra import LocalScheduler, RayScheduler, SlurmScheduler
 from areal.utils import logging, seeding
 from areal.utils.dataloader import create_dataloader
-from areal.utils.hf_utils import load_hf_tokenizer
 from areal.utils.printing import tabulate_stats
 
 logger = logging.getLogger("GSM8KEval")
@@ -17,7 +15,6 @@ def main(args):
     config, _ = load_expr_config(args, GRPOConfig)
     logging.setup_file_logging(f"{config.cluster.fileroot}/eval.log")
 
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
     seeding.set_random_seed(config.seed, key="eval")
 
     rollout_alloc = ModelAllocation.from_str(config.rollout.backend, name="rollout")
@@ -33,7 +30,11 @@ def main(args):
     else:
         raise ValueError(f"Unknown scheduler type: {cfg.type}")
 
-    # Load evaluation dataset
+    from areal.dataset import get_custom_dataset
+    from areal.utils.hf_utils import load_hf_tokenizer
+
+    tokenizer = load_hf_tokenizer(config.tokenizer_path)
+
     valid_dataset = get_custom_dataset(
         split="test", dataset_config=config.valid_dataset, tokenizer=tokenizer
     )

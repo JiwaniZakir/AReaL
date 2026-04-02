@@ -8,11 +8,9 @@ from examples.openai_agents.config import AgentRLConfig
 from areal import PPOTrainer, workflow_context
 from areal.api import AsyncRewardWrapper, RolloutWorkflow
 from areal.api.cli_args import GenerationHyperparameters, load_expr_config
-from areal.dataset import get_custom_dataset
 from areal.experimental.openai import ArealOpenAI
 from areal.utils import stats_tracker
 from areal.utils.dynamic_import import import_from_string
-from areal.utils.hf_utils import load_hf_tokenizer
 
 
 class OpenAIAgentWrapper:
@@ -105,20 +103,6 @@ class OpenAIAgentWorkflow(RolloutWorkflow):
 def main(args):
     config, _ = load_expr_config(args, AgentRLConfig)
 
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
-
-    train_dataset = get_custom_dataset(
-        split="train",
-        dataset_config=config.train_dataset,
-        tokenizer=tokenizer,
-    )
-
-    valid_dataset = get_custom_dataset(
-        split="test",
-        dataset_config=config.valid_dataset,
-        tokenizer=tokenizer,
-    )
-
     workflow_kwargs = dict(
         agent_builder_path=config.agent_builder_path,
         agent_builder_kwargs=config.agent_builder_kwargs,
@@ -128,11 +112,7 @@ def main(args):
     )
     eval_workflow_kwargs = workflow_kwargs.copy()
 
-    with PPOTrainer(
-        config,
-        train_dataset=train_dataset,
-        valid_dataset=valid_dataset,
-    ) as trainer:
+    with PPOTrainer(config) as trainer:
         trainer.train(
             workflow="examples.openai_agents.train_agents.OpenAIAgentWorkflow",
             workflow_kwargs=workflow_kwargs,

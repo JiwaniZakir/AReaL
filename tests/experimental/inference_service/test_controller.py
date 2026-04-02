@@ -353,7 +353,7 @@ class TestGatewayInferenceControllerConstruction:
         controller._callback_host = "127.0.0.1"
         controller._callback_port = 19000
 
-        with patch.object(controller, "_fork_on_guard") as mock_fork:
+        with patch.object(controller, "_async_fork_on_guard") as mock_fork:
             mock_fork.side_effect = [
                 ("127.0.0.1", 18081),
                 ("127.0.0.1", 18082),
@@ -369,7 +369,7 @@ class TestGatewayInferenceControllerConstruction:
                 ],
             )
 
-        data_proxy_cmd = mock_fork.call_args_list[1].kwargs["raw_cmd"]
+        data_proxy_cmd = mock_fork.call_args_list[1].args[4]
         assert "--set-reward-finish-timeout" in data_proxy_cmd
         assert "7.5" in data_proxy_cmd
         assert "--callback-server-addr" in data_proxy_cmd

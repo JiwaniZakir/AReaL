@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+import warnings
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-from datasets import Dataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from areal.api import FinetuneSpec, Scheduler, StepInfo
@@ -16,12 +16,15 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset import get_custom_dataset
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
     SlurmScheduler,
     current_platform,
 )
+from areal.infra.data_service import DataController, DatasetHandle
+from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.data import (
     broadcast_tensor_container,
@@ -38,6 +41,8 @@ from areal.utils.saver import Saver
 from areal.utils.stats_logger import StatsLogger
 
 if TYPE_CHECKING:
+    from datasets import Dataset
+
     from areal.engine import FSDPRWEngine, MegatronRWEngine
     from areal.experimental.engine.archon_engine import ArchonRWEngine
     from areal.trainer.rw.rw_engine import RWController
@@ -68,12 +73,15 @@ def rw_modeling_collate_fn(items):
 
 
 class RWTrainer:
-    def __init__(
-        self,
-        config: RWConfig,
-        train_dataset: Dataset,
-        valid_dataset: Dataset | None = None,
-    ):
+    def __init__(self, config: RWConfig, **kwargs: Any):
+        if kwargs:
+            removed = ", ".join(kwargs.keys())
+            warnings.warn(
+                f"Passing {removed} to RWTrainer() is deprecated. "
+                f"Dataset loading is now handled internally by the DataController.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             # Set up file logging for controller process
@@ -86,6 +94,7 @@ class RWTrainer:
         self.scheduler = None
         if is_single_controller():
             self.scheduler = self._init_scheduler()
+        self.data_controller: DataController | None = None
 
         # Set seed.
         seeding.set_random_seed(config.seed, key=f"trainer{rank}")
@@ -93,35 +102,82 @@ class RWTrainer:
         # Parse per-engine allocation.
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
-        # Create models.
-        self.actor = self._create_actor(config.actor)
+        if is_single_controller():
+            ds_cfg = DataServiceConfig.from_dataset_config(config.train_dataset)
+            controller = DataController(ds_cfg, self.scheduler)
+            controller.initialize(role="data", dp_size=ds_cfg.num_workers)
+            self.data_controller = controller
+            train_handle = controller.register_dataset(
+                dataset_id=f"{config.experiment_name}_{config.trial_name}_train",
+                dataset_path=config.train_dataset.path,
+                dataset_type=config.train_dataset.type,
+                dataset_kwargs=config.train_dataset.dataset_kwargs,
+                tokenizer_or_processor_path=config.tokenizer_path,
+                batch_size=config.train_dataset.batch_size,
+                split=config.train_dataset.split,
+                seed=config.seed,
+                drop_last=config.train_dataset.drop_last,
+                collate_fn=rw_modeling_collate_fn,
+                experiment_name=config.experiment_name,
+                trial_name=config.trial_name,
+                fileroot=config.cluster.fileroot,
+            )
+            ft_spec = FinetuneSpec(
+                total_train_epochs=config.total_train_epochs,
+                dataset_size=train_handle.dataset_size,
+                train_batch_size=config.train_dataset.batch_size,
+            )
+            self.train_dataloader: StatefulDataLoader | DatasetHandle = train_handle
+        else:
+            train_dataset = self._load_dataset(
+                config.train_dataset, split=config.train_dataset.split
+            )
+            ft_spec = FinetuneSpec(
+                total_train_epochs=config.total_train_epochs,
+                dataset_size=len(train_dataset),
+                train_batch_size=config.train_dataset.batch_size,
+            )
 
-        # Create dataloaders
-        self.train_dataset = train_dataset
-        self.valid_dataset = valid_dataset
-        self.train_dataloader = self._create_dataloader(
-            train_dataset,
-            dataset_config=self.config.train_dataset,
-            rank=self.actor.data_parallel_rank,
-            world_size=self.actor.data_parallel_world_size,
-        )
-        self.valid_dataloader = None
-        if self.config.valid_dataset is not None and valid_dataset is not None:
-            self.valid_dataloader = self._create_dataloader(
-                valid_dataset,
-                dataset_config=self.config.valid_dataset,
+        self.actor = self._create_actor(config.actor)
+        self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
+
+        if not is_single_controller():
+            self.train_dataloader = self._create_dataloader(
+                train_dataset,
+                dataset_config=config.train_dataset,
                 rank=self.actor.data_parallel_rank,
                 world_size=self.actor.data_parallel_world_size,
             )
 
-        ft_spec = FinetuneSpec(
-            total_train_epochs=config.total_train_epochs,
-            dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
-            train_batch_size=config.train_dataset.batch_size,
-        )
-
-        # Initialize models
-        self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
+        self.valid_dataloader: StatefulDataLoader | DatasetHandle | None = None
+        if config.valid_dataset is not None:
+            if is_single_controller():
+                assert self.data_controller is not None
+                self.valid_dataloader = self.data_controller.register_dataset(
+                    dataset_id=f"{config.experiment_name}_{config.trial_name}_valid",
+                    dataset_path=config.valid_dataset.path,
+                    dataset_type=config.valid_dataset.type,
+                    dataset_kwargs=config.valid_dataset.dataset_kwargs,
+                    tokenizer_or_processor_path=config.tokenizer_path,
+                    batch_size=config.valid_dataset.batch_size,
+                    split=config.valid_dataset.split,
+                    seed=config.seed,
+                    drop_last=config.valid_dataset.drop_last,
+                    collate_fn=rw_modeling_collate_fn,
+                    experiment_name=config.experiment_name,
+                    trial_name=config.trial_name,
+                    fileroot=config.cluster.fileroot,
+                )
+            else:
+                valid_dataset = self._load_dataset(
+                    config.valid_dataset, split=config.valid_dataset.split
+                )
+                self.valid_dataloader = self._create_dataloader(
+                    valid_dataset,
+                    dataset_config=config.valid_dataset,
+                    rank=self.actor.data_parallel_rank,
+                    world_size=self.actor.data_parallel_world_size,
+                )
 
         # Set up evaluation
         self.evaluator = Evaluator(config.evaluator, ft_spec)
@@ -143,6 +199,14 @@ class RWTrainer:
         )
 
         self._config_perf_tracer()
+
+    def _load_dataset(self, dataset_config, split: str):
+        return get_custom_dataset(
+            split=split,
+            dataset_config=dataset_config,
+            tokenizer=self.tokenizer,
+            processor=self.processor,
+        )
 
     def train(self):
         config = self.config
@@ -239,6 +303,8 @@ class RWTrainer:
                 ),
             ):
                 self.actor.clear_batches(batch)
+                if self.data_controller is not None:
+                    self.data_controller.clear_batches()
 
             with perf_tracer.trace_scope(
                 "train.log_stats",
@@ -253,6 +319,8 @@ class RWTrainer:
 
     def close(self):
         self.saver.finalize()
+        if hasattr(self, "data_controller") and self.data_controller is not None:
+            self.data_controller.destroy()
         self.stats_logger.close()
         self.actor.destroy()
         perf_tracer.save(force=True)

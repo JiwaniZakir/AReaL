@@ -2,10 +2,8 @@ import sys
 
 from areal import PPOTrainer
 from areal.api.cli_args import load_expr_config
-from areal.dataset import get_custom_dataset
 from areal.reward import get_math_verify_worker
 from areal.utils import logging
-from areal.utils.hf_utils import load_hf_tokenizer
 
 from tir_workflow import TIRGRPOConfig  # isort: skip
 
@@ -31,16 +29,6 @@ def main(args):
     logger.info(f"Model: {config.actor.path}")
     logger.info(f"Batch size: {config.train_dataset.batch_size}")
 
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
-
-    # Load datasets
-    train_dataset = get_custom_dataset(
-        split="train", dataset_config=config.train_dataset, tokenizer=tokenizer
-    )
-    valid_dataset = get_custom_dataset(
-        split="test", dataset_config=config.valid_dataset, tokenizer=tokenizer
-    )
-
     workflow_kwargs = dict(
         reward_fn="examples.tir.train_tir.math_reward_fn",
         gconfig=config.gconfig,
@@ -51,8 +39,7 @@ def main(args):
     eval_workflow_kwargs = workflow_kwargs.copy()
     eval_workflow_kwargs["gconfig"] = config.gconfig.new(temperature=0.6)
 
-    # Create trainer
-    with PPOTrainer(config, train_dataset, valid_dataset) as trainer:
+    with PPOTrainer(config) as trainer:
         # Run training
         trainer.train(
             workflow="examples.tir.tir_workflow.TIRWorkflow",

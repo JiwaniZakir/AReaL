@@ -1,11 +1,8 @@
 import sys
 
-from datasets import load_dataset
-
 from areal import PPOTrainer
 from areal.api.cli_args import GRPOConfig, load_expr_config
 from areal.reward import get_math_verify_worker
-from areal.utils.hf_utils import load_hf_tokenizer
 
 
 def get_input_ids_fn(data, tokenizer, enable_thinking):
@@ -31,16 +28,6 @@ def data_extract_prompt_fn(data):
     return data["prompt"]
 
 
-def get_boba_math_dataset(path, tokenizer):
-    dataset = load_dataset(
-        path="json",
-        split="train",
-        data_files=path,
-    )
-    dataset = dataset.filter(lambda x: len(tokenizer.encode(x["prompt"])) <= 1024)
-    return dataset
-
-
 def boba_reward_fn(
     prompts, completions, prompt_ids, completion_ids, solutions, **kwargs
 ) -> float:
@@ -61,9 +48,6 @@ def boba_reward_fn(
 
 def main(args):
     config, _ = load_expr_config(args, GRPOConfig)
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
-
-    train_dataset = get_boba_math_dataset(config.train_dataset.path, tokenizer)
 
     workflow_kwargs = dict(
         reward_fn="examples.math.boba_grpo.boba_reward_fn",
@@ -74,11 +58,7 @@ def main(args):
         data_extract_prompt_fn="examples.math.boba_grpo.data_extract_prompt_fn",
     )
 
-    with PPOTrainer(
-        config,
-        train_dataset=train_dataset,
-        valid_dataset=None,
-    ) as trainer:
+    with PPOTrainer(config) as trainer:
         trainer.train(
             workflow="areal.workflow.rlvr.RLVRWorkflow",
             workflow_kwargs=workflow_kwargs,

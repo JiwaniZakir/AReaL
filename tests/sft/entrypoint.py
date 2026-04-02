@@ -6,8 +6,6 @@ import torch.distributed as dist
 
 from areal import SFTTrainer
 from areal.api.cli_args import SFTConfig, load_expr_config
-from areal.dataset import get_custom_dataset
-from areal.utils.hf_utils import load_hf_tokenizer
 
 
 class MinimalSFTTrainer(SFTTrainer):
@@ -25,19 +23,8 @@ class MinimalSFTTrainer(SFTTrainer):
 
 def main() -> None:
     config, _ = load_expr_config(sys.argv[1:], SFTConfig)
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
 
-    train_dataset = get_custom_dataset(
-        split="train",
-        dataset_config=config.train_dataset,
-        tokenizer=tokenizer,
-    )
-
-    with MinimalSFTTrainer(
-        config,
-        train_dataset=train_dataset,
-        valid_dataset=None,
-    ) as trainer:
+    with MinimalSFTTrainer(config) as trainer:
         trainer.train()
 
         # Save losses to JSON for test assertions

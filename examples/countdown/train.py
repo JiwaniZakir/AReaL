@@ -2,8 +2,6 @@ import sys
 import uuid
 
 import torch
-from datasets import load_dataset
-from datasets.distributed import split_dataset_by_node
 from reward_score import compute_score
 from transformers import PreTrainedTokenizerFast
 
@@ -67,30 +65,15 @@ class CountDownWorkflow(RolloutWorkflow):
         }
 
 
-def get_countdown_dataset(dataset_path, rank, world_size):
-    dataset = load_dataset(
-        path="json",
-        split="train",
-        data_files=dataset_path,
-    )
-    return split_dataset_by_node(dataset, rank=rank, world_size=world_size)
-
-
 def main(args):
     config, _ = load_expr_config(args, GRPOConfig)
-
-    train_dataset = load_dataset(
-        path="json",
-        split="train",
-        data_files=config.train_dataset.path,
-    )
 
     workflow_kwargs = dict(
         gconfig=config.gconfig,
         tokenizer=config.tokenizer_path,
     )
 
-    with PPOTrainer(config, train_dataset=train_dataset) as trainer:
+    with PPOTrainer(config) as trainer:
         trainer.train(
             workflow="examples.countdown.train.CountDownWorkflow",
             workflow_kwargs=workflow_kwargs,

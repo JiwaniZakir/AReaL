@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+import warnings
+from typing import TYPE_CHECKING, Any
 
 import torch.distributed as dist
-from datasets import Dataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from areal.api import FinetuneSpec, Scheduler, StepInfo
@@ -15,12 +15,15 @@ from areal.api.cli_args import (
     TrainEngineConfig,
     ValidDatasetConfig,
 )
+from areal.dataset import get_custom_dataset
 from areal.infra import (
     LocalScheduler,
     RayScheduler,
     SlurmScheduler,
     current_platform,
 )
+from areal.infra.data_service import DataController, DatasetHandle
+from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.data import (
     broadcast_tensor_container,
@@ -46,15 +49,17 @@ logger = logging.getLogger("SFTTrainer")
 
 
 class SFTTrainer:
-    def __init__(
-        self,
-        config: SFTConfig,
-        train_dataset: Dataset,
-        valid_dataset: Dataset | None = None,
-    ):
+    def __init__(self, config: SFTConfig, **kwargs: Any):
+        if kwargs:
+            removed = ", ".join(kwargs.keys())
+            warnings.warn(
+                f"Passing {removed} to SFTTrainer() is deprecated. "
+                f"Dataset loading is now handled internally by the DataController.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
-            # Set up file logging for controller process
             logging.setup_file_logging(StatsLogger.get_log_path(config.stats_logger))
 
         self.config = config
@@ -64,54 +69,96 @@ class SFTTrainer:
         self.scheduler = None
         if is_single_controller():
             self.scheduler = self._init_scheduler()
+        self.data_controller: DataController | None = None
 
-        # Set seed.
         seeding.set_random_seed(config.seed, key=f"trainer{rank}")
 
-        # Parse per-engine allocation.
         self.actor_alloc = ModelAllocation.from_str(config.actor.backend, name="actor")
 
-        # Create models.
-        self.actor = self._create_actor(config.actor)
+        if is_single_controller():
+            # Single-controller: data service first → ft_spec → engines
+            ds_cfg = DataServiceConfig.from_dataset_config(config.train_dataset)
+            controller = DataController(ds_cfg, self.scheduler)
+            controller.initialize(role="data", dp_size=ds_cfg.num_workers)
+            self.data_controller = controller
 
-        # Create dataloaders
-        self.train_dataset = train_dataset
-        self.valid_dataset = valid_dataset
-        self.train_dataloader = self._create_dataloader(
-            train_dataset,
-            dataset_config=self.config.train_dataset,
-            rank=self.actor.data_parallel_rank,
-            world_size=self.actor.data_parallel_world_size,
-        )
-        self.valid_dataloader = None
-        if self.config.valid_dataset is not None and valid_dataset is not None:
-            self.valid_dataloader = self._create_dataloader(
-                valid_dataset,
-                dataset_config=self.config.valid_dataset,
+            train_handle = controller.register_dataset(
+                dataset_id=f"{config.experiment_name}_{config.trial_name}_train",
+                dataset_path=config.train_dataset.path,
+                dataset_type=config.train_dataset.type,
+                dataset_kwargs=config.train_dataset.dataset_kwargs,
+                tokenizer_or_processor_path=config.tokenizer_path,
+                batch_size=config.train_dataset.batch_size,
+                split=config.train_dataset.split,
+                seed=config.seed,
+                drop_last=config.train_dataset.drop_last,
+                collate_fn=collate_samples_to_list,
+                experiment_name=config.experiment_name,
+                trial_name=config.trial_name,
+                fileroot=config.cluster.fileroot,
+            )
+            ft_spec = FinetuneSpec(
+                total_train_epochs=config.total_train_epochs,
+                dataset_size=train_handle.dataset_size,
+                train_batch_size=config.train_dataset.batch_size,
+            )
+            self.train_dataloader: StatefulDataLoader | DatasetHandle = train_handle
+        else:
+            # SPMD: load locally → ft_spec → local dataloaders
+            train_dataset = self._load_dataset(
+                config.train_dataset, split=config.train_dataset.split
+            )
+            ft_spec = FinetuneSpec(
+                total_train_epochs=config.total_train_epochs,
+                dataset_size=len(train_dataset),
+                train_batch_size=config.train_dataset.batch_size,
+            )
+
+        self.actor = self._create_actor(config.actor)
+        self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
+
+        if not is_single_controller():
+            self.train_dataloader = self._create_dataloader(
+                train_dataset,
+                dataset_config=config.train_dataset,
                 rank=self.actor.data_parallel_rank,
                 world_size=self.actor.data_parallel_world_size,
             )
 
-        ft_spec = FinetuneSpec(
-            total_train_epochs=config.total_train_epochs,
-            dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
-            train_batch_size=config.train_dataset.batch_size,
-        )
+        self.valid_dataloader: StatefulDataLoader | DatasetHandle | None = None
+        if config.valid_dataset is not None:
+            if is_single_controller():
+                assert self.data_controller is not None
+                self.valid_dataloader = self.data_controller.register_dataset(
+                    dataset_id=f"{config.experiment_name}_{config.trial_name}_valid",
+                    dataset_path=config.valid_dataset.path,
+                    dataset_type=config.valid_dataset.type,
+                    dataset_kwargs=config.valid_dataset.dataset_kwargs,
+                    tokenizer_or_processor_path=config.tokenizer_path,
+                    batch_size=config.valid_dataset.batch_size,
+                    split=config.valid_dataset.split,
+                    seed=config.seed,
+                    drop_last=config.valid_dataset.drop_last,
+                    collate_fn=collate_samples_to_list,
+                    experiment_name=config.experiment_name,
+                    trial_name=config.trial_name,
+                    fileroot=config.cluster.fileroot,
+                )
+            else:
+                valid_dataset = self._load_dataset(
+                    config.valid_dataset, split=config.valid_dataset.split
+                )
+                self.valid_dataloader = self._create_dataloader(
+                    valid_dataset,
+                    dataset_config=config.valid_dataset,
+                    rank=self.actor.data_parallel_rank,
+                    world_size=self.actor.data_parallel_world_size,
+                )
 
-        # Initialize models
-        self.actor.initialize(addr=None, ft_spec=ft_spec, role="actor")
-
-        # Set up evaluation
         self.evaluator = Evaluator(config.evaluator, ft_spec)
-
-        # Set up save as HF model
         self.saver = Saver(config.saver, ft_spec)
         self.recover_handler = RecoverHandler(config.recover, ft_spec)
-
-        # Set up statistics logging (wandb, tensoboard, etc.)
         self.stats_logger = StatsLogger(config, ft_spec)
-
-        # Set up checkpointing for recover
         self.recover_info = self.recover_handler.load(
             self.actor,
             self.saver,
@@ -119,8 +166,15 @@ class SFTTrainer:
             self.stats_logger,
             self.train_dataloader,
         )
-
         self._config_perf_tracer()
+
+    def _load_dataset(self, dataset_config, split: str):
+        return get_custom_dataset(
+            split=split,
+            dataset_config=dataset_config,
+            tokenizer=self.tokenizer,
+            processor=self.processor,
+        )
 
     def train(self):
         config = self.config
@@ -155,7 +209,6 @@ class SFTTrainer:
             ):
                 batch = self._load_bcast_from(data_generator)
 
-            # Wait for async checkpoint staging to complete before modifying parameters
             self.saver.maybe_wait_for_staging()
 
             with (
@@ -217,6 +270,8 @@ class SFTTrainer:
                 ),
             ):
                 self.actor.clear_batches(batch)
+                if self.data_controller is not None:
+                    self.data_controller.clear_batches()
 
             with perf_tracer.trace_scope(
                 "train.log_stats",
@@ -231,6 +286,8 @@ class SFTTrainer:
 
     def close(self):
         self.saver.finalize()
+        if hasattr(self, "data_controller") and self.data_controller is not None:
+            self.data_controller.destroy()
         self.stats_logger.close()
         self.actor.destroy()
         perf_tracer.save(force=True)
@@ -262,7 +319,7 @@ class SFTTrainer:
 
     def _create_dataloader(
         self,
-        dataset: Dataset,
+        dataset,
         dataset_config: TrainDatasetConfig | ValidDatasetConfig,
         rank: int,
         world_size: int,
@@ -308,7 +365,6 @@ class SFTTrainer:
         if is_single_controller():
             return batch
 
-        # NOTE: data are identical across model+context parallel group
         batch = tensor_container_to(batch, current_platform.current_device())
         batch = broadcast_tensor_container(
             batch,
@@ -318,7 +374,6 @@ class SFTTrainer:
         return batch
 
     def _save_hf(self, epoch: int, epoch_step: int, global_step: int):
-        # Save as HF models for evaluation
         self.saver.save(
             self.actor,
             epoch,
@@ -328,13 +383,11 @@ class SFTTrainer:
             processor=self.processor,
         )
 
-        # Async mode: synchronization handled by AsyncCheckpointManager
         if not self.saver.is_async:
             dist.barrier(group=self.actor.cpu_group)
             current_platform.synchronize()
 
     def _save_recover_checkpoint(self, epoch: int, epoch_step: int, global_step: int):
-        # Save recoverable checkpoints
         to_save: dict = dict(default=self.actor)
         step_info = StepInfo(
             global_step=global_step,
@@ -383,7 +436,6 @@ class SFTTrainer:
         current_platform.synchronize()
 
     def _export_and_commit_stats(self, epoch: int, epoch_step: int, global_step: int):
-        # Upload statistics to the logger (e.g., wandb)
         stats = self.actor.export_stats()
         self.stats_logger.commit(epoch, epoch_step, global_step, stats)
 

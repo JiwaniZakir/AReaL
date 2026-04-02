@@ -6,8 +6,6 @@ import torch.distributed as dist
 
 from areal import PPOTrainer
 from areal.api.cli_args import GRPOConfig, load_expr_config
-from areal.dataset import get_custom_dataset
-from areal.utils.hf_utils import load_hf_tokenizer
 from areal.workflow import RLVRWorkflow
 
 
@@ -26,19 +24,8 @@ class MinimalPPOTrainer(PPOTrainer):
 
 def main() -> None:
     config, _ = load_expr_config(sys.argv[1:], GRPOConfig)
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
 
-    train_dataset = get_custom_dataset(
-        split="train",
-        dataset_config=config.train_dataset,
-        tokenizer=tokenizer,
-    )
-
-    with MinimalPPOTrainer(
-        config,
-        train_dataset=train_dataset,
-        valid_dataset=None,
-    ) as trainer:
+    with MinimalPPOTrainer(config) as trainer:
         workflow = RLVRWorkflow
         workflow_kwargs = dict(
             reward_fn="areal.reward.gsm8k_reward_fn",

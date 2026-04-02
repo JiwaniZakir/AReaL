@@ -6,12 +6,10 @@ from transformers import PreTrainedTokenizerFast
 from areal import PPOTrainer, workflow_context
 from areal.api import AsyncRewardWrapper, RolloutWorkflow
 from areal.api.cli_args import GenerationHyperparameters, GRPOConfig, load_expr_config
-from areal.dataset import get_custom_dataset
 from areal.experimental.camel.openai_model import AReaLOpenAICompatibleModel
 from areal.experimental.openai import ArealOpenAI
 from areal.reward import get_math_verify_worker
 from areal.utils import stats_tracker
-from areal.utils.hf_utils import load_hf_tokenizer
 
 
 @dataclass
@@ -106,21 +104,13 @@ class CamelRLVRWorkflow(RolloutWorkflow):
 def main(args):
     config, _ = load_expr_config(args, AgentRLConfig)
 
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
-
-    # Load dataset
-    train_dataset = get_custom_dataset(
-        split="train", dataset_config=config.train_dataset, tokenizer=tokenizer
-    )
-
     workflow_kwargs = dict(
         gconfig=config.gconfig,
         tokenizer=config.tokenizer_path,
         max_tokens=config.max_tokens_per_trajectory,
     )
 
-    # Create trainer (no valid_dataset for this example)
-    with PPOTrainer(config, train_dataset, valid_dataset=None) as trainer:
+    with PPOTrainer(config) as trainer:
         # Run training
         trainer.train(
             workflow="examples.camel.train.CamelRLVRWorkflow",

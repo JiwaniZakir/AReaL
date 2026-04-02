@@ -120,10 +120,26 @@ def _get_custom_dataset(
             **kwargs,
         )
     else:
-        raise ValueError(
-            f"Dataset {path} with split {split} and training type {type} is not supported. "
-            f"Supported datasets are: {VALID_DATASETS}. "
-        )
+        # Fallback: try loading as a generic HuggingFace dataset from disk.
+        # This supports arbitrary datasets saved via dataset.save_to_disk().
+        try:
+            from datasets import DatasetDict, load_from_disk
+
+            dataset = load_from_disk(path)
+            if isinstance(dataset, DatasetDict):
+                if split and split in dataset:
+                    return dataset[split]
+                available = list(dataset.keys())
+                if available:
+                    return dataset[available[0]]
+                raise ValueError(f"Empty DatasetDict at {path}")
+            return dataset
+        except Exception as load_err:
+            raise ValueError(
+                f"Dataset {path} with split {split} and training type {type} is not supported. "
+                f"Supported datasets are: {VALID_DATASETS}. "
+                f"Also failed to load from disk: {load_err}"
+            )
 
 
 def get_custom_dataset(

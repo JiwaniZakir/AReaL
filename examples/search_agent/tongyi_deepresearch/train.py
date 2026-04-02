@@ -6,7 +6,6 @@ import sys
 import uuid
 from pathlib import Path
 
-from datasets import load_dataset
 from openai import AsyncOpenAI
 from transformers import PreTrainedTokenizerFast
 
@@ -18,7 +17,6 @@ from areal.api.cli_args import (
 )
 from areal.experimental.openai import ArealOpenAI
 from areal.utils import logging, stats_tracker
-from areal.utils.hf_utils import load_hf_tokenizer
 
 try:  # Package-style relative import (works if executed via -m with package context)
     from .react_agent import MultiTurnReactAgent  # type: ignore
@@ -100,26 +98,10 @@ class TongyiDeepResearchReactWorkflow(RolloutWorkflow):
             return completion_with_rewards
 
 
-def get_search_dataset(dataset_path, tokenizer):
-    dataset = load_dataset(
-        path="json",
-        split="train",
-        data_files=dataset_path,
-    )
-    # dataset = dataset.filter(lambda x: len(tokenizer.encode(x["question"])) <= 1024)
-    return dataset
-
-
 def main(args):
     config, _ = load_expr_config(args, AgentRLConfig)
 
-    tokenizer = load_hf_tokenizer(config.tokenizer_path)
-
-    # Load dataset
-    train_dataset = get_search_dataset(config.train_dataset.path, tokenizer=tokenizer)
-
-    # Create trainer (no valid_dataset for this example)
-    with PPOTrainer(config, train_dataset, valid_dataset=None) as trainer:
+    with PPOTrainer(config) as trainer:
         # Launch judge LLM
         from areal.api import ModelAllocation
         from areal.api.cli_args import SGLangConfig

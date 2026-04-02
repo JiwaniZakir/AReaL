@@ -9,30 +9,33 @@ server processes are forked through RPCGuard (a lightweight process manager).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import threading
 import time
-import traceback
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 
+import aiohttp
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
-if TYPE_CHECKING:
-    from areal.api.scheduler_api import Scheduler, Worker
-
+from areal.api.alloc_mode import ModelAllocation
+from areal.api.cli_args import SchedulingSpec, SchedulingStrategy
 from areal.api.io_struct import LocalInfServerInfo
+from areal.api.scheduler_api import Job
 from areal.experimental.inference_service.controller.config import (
     GatewayControllerConfig,
 )
 from areal.utils import logging
 from areal.utils.network import format_hostport
 
+if TYPE_CHECKING:
+    from areal.api.scheduler_api import Scheduler, Worker
 logger = logging.getLogger("GatewayInferenceController")
 
 _MAX_COMPLETED_ONLINE_RESULTS = 1024
@@ -80,8 +83,6 @@ class GatewayInferenceController:
         config: GatewayControllerConfig,
         scheduler: Scheduler,
     ) -> None:
-        from areal.api.alloc_mode import ModelAllocation
-
         self.config = config
         self.scheduler = scheduler
 
@@ -196,24 +197,6 @@ class GatewayInferenceController:
         *args: Any,
         **kwargs: Any,
     ) -> None:
-        """Launch all servers as worker processes via the scheduler.
-
-        In both cases we create ``dp_size`` RPCGuard workers and fork
-        services onto them:
-
-        * **server_infos is None** — fork SGLang server + data proxy on
-          every worker; fork router + gateway on worker 0.
-        * **server_infos is not None** — SGLang servers already exist so
-          we only fork data proxy on every worker; fork router + gateway
-          on worker 0.
-        """
-        from dataclasses import asdict
-
-        import requests
-
-        from areal.api.cli_args import SchedulingSpec, SchedulingStrategy
-        from areal.api.scheduler_api import Job
-
         alloc = self.rollout_alloc
         dp_size = alloc.parallel.dp_size
         cfg = self.config
@@ -221,14 +204,10 @@ class GatewayInferenceController:
 
         inf_backend = alloc.backend
 
-        # ==================================================================
-        # Step 0: Always create dp_size RPCGuard workers
-        # ==================================================================
+        # Step 0: Create RPCGuard workers (synchronous scheduler call)
         inf_spec = SchedulingSpec(**asdict(cfg.scheduling_spec[0]))
         instance_size = alloc.parallel.tp_size * alloc.parallel.pp_size
         if server_infos is not None:
-            # Pre-existing inference servers — RPCGuard workers only host
-            # CPU services (data proxy, router, gateway), no GPUs needed.
             inf_spec.gpu = 0
         else:
             inf_spec.cpu *= instance_size
@@ -236,7 +215,6 @@ class GatewayInferenceController:
             if inf_spec.gpu > 0:
                 inf_spec.gpu = instance_size
 
-        # Override cmd to launch RPCGuard instead of RPC server
         inf_spec.cmd = "python -m areal.experimental.inference_service.guard"
 
         inf_role = f"{self._worker_role}{self._INF_SUFFIX}"
@@ -253,25 +231,18 @@ class GatewayInferenceController:
         self.workers = inf_workers
         logger.info("RPCGuard workers ready: %s", [w.id for w in inf_workers])
 
-        # ==================================================================
-        # Step 1: Launch inference servers (skip when pre-existing)
-        # ==================================================================
-        if server_infos is not None:
-            # Pre-existing servers — just record their addresses
-            self.server_infos = server_infos
-            self._inf_addrs = [
-                f"http://{format_hostport(info.host, info.port)}"
-                for info in server_infos
-            ]
-            logger.info(
-                "Using %d pre-existing server_infos, skipping inference server fork",
-                len(server_infos),
-            )
-        else:
+        guard_addrs = [
+            f"http://{format_hostport(w.ip, int(w.worker_ports[0]))}"
+            for w in inf_workers
+        ]
+        guard_addr_0 = guard_addrs[0]
+
+        # Build inference server launch command builder (if needed)
+        _build_launch_cmd = None  # type: ignore[assignment]
+        if server_infos is None:
             tp_size = alloc.parallel.tp_size
 
-            # Build backend-specific launch command builder
-            if inf_backend == "sglang":
+            if inf_backend in ("sglang", None):
                 from areal.api.cli_args import SGLangConfig
 
                 sglang_config = SGLangConfig(
@@ -325,169 +296,188 @@ class GatewayInferenceController:
             else:
                 raise ValueError(f"Unsupported inference backend: {inf_backend!r}")
 
-            # For each RPCGuard worker: alloc port, build cmd, fork server
-            for rank, worker in enumerate(inf_workers):
-                guard_addr = (
-                    f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}"
+        async with aiohttp.ClientSession() as session:
+            # Wave 1: Fork inference servers (if needed) + Router in parallel
+            wave1_tasks: list[Any] = []
+
+            if server_infos is not None:
+                self.server_infos = server_infos
+                self._inf_addrs = [
+                    f"http://{format_hostport(info.host, info.port)}"
+                    for info in server_infos
+                ]
+                logger.info(
+                    "Using %d pre-existing server_infos, "
+                    "skipping inference server fork",
+                    len(server_infos),
                 )
+            else:
 
-                resp = requests.post(
-                    f"{guard_addr}/alloc_ports",
-                    json={"count": 1},
-                    timeout=30,
-                )
-                resp.raise_for_status()
-                port_data = resp.json()
-                inf_host = port_data["host"]
-                inf_port = port_data["ports"][0]
+                async def _launch_inf_server(rank: int) -> tuple[str, int]:
+                    guard_addr = guard_addrs[rank]
 
-                cmd = _build_launch_cmd(inf_host, inf_port)
+                    async with session.post(
+                        f"{guard_addr}/alloc_ports",
+                        json={"count": 1},
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        resp.raise_for_status()
+                        port_data = await resp.json()
+                    inf_host = port_data["host"]
+                    inf_port = port_data["ports"][0]
 
-                fork_payload: dict[str, Any] = {
-                    "role": "inf-server",
-                    "worker_index": rank,
-                    "raw_cmd": cmd,
-                }
-                if inf_backend == "vllm":
-                    from areal.infra.utils.launcher import (
-                        TRITON_CACHE_PATH as _TRITON_CACHE,
-                    )
-                    from areal.infra.utils.launcher import (
-                        VLLM_CACHE_ROOT as _VLLM_CACHE,
-                    )
+                    cmd = _build_launch_cmd(inf_host, inf_port)
 
-                    fork_payload["env"] = {
-                        "TRITON_CACHE_PATH": os.path.join(
-                            os.environ.get("TRITON_CACHE_PATH", _TRITON_CACHE),
-                            str(uuid.uuid4()),
-                        ),
-                        "VLLM_CACHE_ROOT": os.path.join(
-                            os.environ.get("VLLM_CACHE_ROOT", _VLLM_CACHE),
-                            str(uuid.uuid4()),
-                        ),
-                        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+                    fork_payload: dict[str, Any] = {
+                        "role": "inf-server",
+                        "worker_index": rank,
+                        "raw_cmd": cmd,
                     }
+                    if inf_backend == "vllm":
+                        from areal.infra.utils.launcher import (
+                            TRITON_CACHE_PATH as _TRITON_CACHE,
+                        )
+                        from areal.infra.utils.launcher import (
+                            VLLM_CACHE_ROOT as _VLLM_CACHE,
+                        )
 
-                resp = requests.post(
-                    f"{guard_addr}/fork",
-                    json=fork_payload,
-                    timeout=30,
-                )
-                resp.raise_for_status()
+                        fork_payload["env"] = {
+                            "TRITON_CACHE_PATH": os.path.join(
+                                os.environ.get("TRITON_CACHE_PATH", _TRITON_CACHE),
+                                str(uuid.uuid4()),
+                            ),
+                            "VLLM_CACHE_ROOT": os.path.join(
+                                os.environ.get("VLLM_CACHE_ROOT", _VLLM_CACHE),
+                                str(uuid.uuid4()),
+                            ),
+                            "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+                        }
 
-                addr = f"http://{format_hostport(inf_host, inf_port)}"
-                self._inf_addrs.append(addr)
-                self.server_infos.append(
-                    LocalInfServerInfo(
-                        host=inf_host,
-                        port=inf_port,
-                        process=None,  # type: ignore[arg-type]  # RPCGuard manages process
+                    async with session.post(
+                        f"{guard_addr}/fork",
+                        json=fork_payload,
+                        timeout=aiohttp.ClientTimeout(total=30),
+                    ) as resp:
+                        resp.raise_for_status()
+
+                    self._forked_services.append((guard_addr, "inf-server", rank))
+
+                    addr = f"http://{format_hostport(inf_host, inf_port)}"
+                    await self._async_wait_for_service(
+                        session,
+                        f"{addr}/health",
+                        f"InfServer-{rank}",
+                        timeout=cfg.setup_timeout,
                     )
-                )
+                    return inf_host, inf_port
 
-            # Wait for inference servers to be healthy
-            for i, addr in enumerate(self._inf_addrs):
-                self._wait_for_service(
-                    f"{addr}/health", f"InfServer-{i}", timeout=cfg.setup_timeout
-                )
-        logger.info("Inference servers: %s", self._inf_addrs)
+                for rank in range(dp_size):
+                    wave1_tasks.append(_launch_inf_server(rank))
 
-        # ==================================================================
-        # Step 2: Fork Router on worker 0
-        # ==================================================================
-        router_cmd = [
-            sys.executable,
-            "-m",
-            "areal.experimental.inference_service.router",
-            "--admin-api-key",
-            admin_api_key,
-            "--routing-strategy",
-            cfg.routing_strategy,
-            "--poll-interval",
-            str(cfg.poll_interval),
-            "--log-level",
-            cfg.log_level,
-        ]
-
-        guard_addr_0 = f"http://{format_hostport(self.workers[0].ip, int(self.workers[0].worker_ports[0]))}"
-        router_host, router_port = self._fork_on_guard(
-            guard_addr=guard_addr_0,
-            role="router",
-            worker_index=0,
-            raw_cmd=router_cmd,
-        )
-        self._router_addr = f"http://{format_hostport(router_host, router_port)}"
-        logger.info("Router: %s", self._router_addr)
-
-        # ==================================================================
-        # Step 3: Fork Data Proxies on all workers (raw_cmd mode)
-        # ==================================================================
-        data_proxy_base_cmd = [
-            sys.executable,
-            "-m",
-            "areal.experimental.inference_service.data_proxy",
-            "--tokenizer-path",
-            cfg.tokenizer_path,
-            "--admin-api-key",
-            admin_api_key,
-            "--log-level",
-            cfg.log_level,
-            "--request-timeout",
-            str(cfg.request_timeout),
-            "--set-reward-finish-timeout",
-            str(cfg.set_reward_finish_timeout),
-            "--callback-server-addr",
-            f"http://{self.callback_addr}",
-        ]
-
-        for rank, worker in enumerate(inf_workers):
-            guard_addr = (
-                f"http://{format_hostport(worker.ip, int(worker.worker_ports[0]))}"
+            router_task = self._async_fork_on_guard(
+                session,
+                guard_addr_0,
+                "router",
+                0,
+                [
+                    sys.executable,
+                    "-m",
+                    "areal.experimental.inference_service.router",
+                    "--admin-api-key",
+                    admin_api_key,
+                    "--routing-strategy",
+                    cfg.routing_strategy,
+                    "--poll-interval",
+                    str(cfg.poll_interval),
+                    "--log-level",
+                    cfg.log_level,
+                ],
             )
-            # Each data proxy connects to its corresponding inference server
-            data_proxy_cmd = data_proxy_base_cmd + [
-                "--backend-addr",
-                self._inf_addrs[rank],
-                "--backend-type",
-                inf_backend or "sglang",
+            wave1_tasks.append(router_task)
+
+            wave1_results = await asyncio.gather(*wave1_tasks)
+
+            if server_infos is None:
+                inf_results = wave1_results[:-1]
+                for inf_host, inf_port in inf_results:
+                    addr = f"http://{format_hostport(inf_host, inf_port)}"
+                    self._inf_addrs.append(addr)
+                    self.server_infos.append(
+                        LocalInfServerInfo(
+                            host=inf_host,
+                            port=inf_port,
+                            process=None,  # type: ignore[arg-type]
+                        )
+                    )
+
+            router_host, router_port = wave1_results[-1]
+            self._router_addr = f"http://{format_hostport(router_host, router_port)}"
+            logger.info("Inference servers: %s", self._inf_addrs)
+            logger.info("Router: %s", self._router_addr)
+
+            # Wave 2: Fork Data Proxies + Gateway in parallel
+            data_proxy_base_cmd = [
+                sys.executable,
+                "-m",
+                "areal.experimental.inference_service.data_proxy",
+                "--tokenizer-path",
+                cfg.tokenizer_path,
+                "--admin-api-key",
+                admin_api_key,
+                "--log-level",
+                cfg.log_level,
+                "--request-timeout",
+                str(cfg.request_timeout),
+                "--set-reward-finish-timeout",
+                str(cfg.set_reward_finish_timeout),
+                "--callback-server-addr",
+                f"http://{self.callback_addr}",
             ]
-            data_proxy_host, data_proxy_port = self._fork_on_guard(
-                guard_addr=guard_addr,
-                role="data-proxy",
-                worker_index=rank,
-                raw_cmd=data_proxy_cmd,
+
+            proxy_tasks = [
+                self._async_fork_on_guard(
+                    session,
+                    guard_addrs[rank],
+                    "data-proxy",
+                    rank,
+                    data_proxy_base_cmd
+                    + [
+                        "--backend-addr",
+                        self._inf_addrs[rank],
+                        "--backend-type",
+                        inf_backend or "sglang",
+                    ],
+                )
+                for rank in range(dp_size)
+            ]
+            gw_task = self._async_fork_on_guard(
+                session,
+                guard_addr_0,
+                "gateway",
+                0,
+                [
+                    sys.executable,
+                    "-m",
+                    "areal.experimental.inference_service.gateway",
+                    "--admin-api-key",
+                    admin_api_key,
+                    "--router-addr",
+                    self._router_addr,
+                    "--forward-timeout",
+                    str(cfg.request_timeout),
+                    "--log-level",
+                    cfg.log_level,
+                ],
             )
-            self._data_proxy_addrs.append(
-                f"http://{format_hostport(data_proxy_host, data_proxy_port)}"
-            )
 
-        logger.info("Data proxies: %s", self._data_proxy_addrs)
+            wave2_results = await asyncio.gather(*proxy_tasks, gw_task)
 
-        # ==================================================================
-        # Step 4: Fork Gateway on worker 0
-        # ==================================================================
-        gw_cmd = [
-            sys.executable,
-            "-m",
-            "areal.experimental.inference_service.gateway",
-            "--admin-api-key",
-            admin_api_key,
-            "--router-addr",
-            self._router_addr,
-            "--forward-timeout",
-            str(cfg.request_timeout),
-            "--log-level",
-            cfg.log_level,
-        ]
-
-        gw_host, gw_port = self._fork_on_guard(
-            guard_addr=guard_addr_0,
-            role="gateway",
-            worker_index=0,
-            raw_cmd=gw_cmd,
-        )
-        self._gateway_addr = f"http://{format_hostport(gw_host, gw_port)}"
-        logger.info("Gateway: %s", self._gateway_addr)
+            for host, port in wave2_results[:-1]:
+                self._data_proxy_addrs.append(f"http://{format_hostport(host, port)}")
+            gw_host, gw_port = wave2_results[-1]
+            self._gateway_addr = f"http://{format_hostport(gw_host, gw_port)}"
+            logger.info("Data proxies: %s", self._data_proxy_addrs)
+            logger.info("Gateway: %s", self._gateway_addr)
 
     # -- Service health checks & registration ------------------------------
 
@@ -495,34 +485,40 @@ class GatewayInferenceController:
         self, url: str, name: str, timeout: float | None = None
     ) -> None:
         """Wait for a service to become healthy."""
-        import requests
+        from areal.infra.utils.concurrent import run_async_task
 
-        timeout = timeout or self.config.setup_timeout
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                resp = requests.get(url, timeout=2)
-                if resp.status_code == 200:
-                    logger.info("%s is ready at %s", name, url)
-                    return
-            except requests.RequestException:
-                pass
-            time.sleep(0.1)
-        raise TimeoutError(f"{name} did not become healthy at {url} within {timeout}s")
+        async def _wait() -> None:
+            async with aiohttp.ClientSession() as session:
+                await self._async_wait_for_service(session, url, name, timeout)
+
+        run_async_task(_wait)
 
     def _register_data_proxies_in_router(self) -> None:
         """Register all data proxy workers in the router and store their worker IDs."""
-        import requests
+        from areal.infra.utils.concurrent import run_async_task
 
-        for data_proxy_addr in self._data_proxy_addrs:
-            resp = requests.post(
+        run_async_task(self._async_register_data_proxies_in_router)
+
+    async def _async_register_data_proxies_in_router(self) -> None:
+        async def _register_one(
+            session: aiohttp.ClientSession, data_proxy_addr: str
+        ) -> tuple[str, str | None]:
+            async with session.post(
                 f"{self._router_addr}/register",
                 json={"worker_addr": data_proxy_addr},
                 headers={"Authorization": f"Bearer {self.config.openai.admin_api_key}"},
-                timeout=5,
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                resp.raise_for_status()
+                result = await resp.json()
+            return data_proxy_addr, result.get("worker_id")
+
+        async with aiohttp.ClientSession() as session:
+            results = await asyncio.gather(
+                *(_register_one(session, addr) for addr in self._data_proxy_addrs)
             )
-            resp.raise_for_status()
-            worker_id = resp.json().get("worker_id")
+
+        for data_proxy_addr, worker_id in results:
             if worker_id:
                 self._worker_ids[data_proxy_addr] = worker_id
             logger.info(
@@ -687,33 +683,22 @@ class GatewayInferenceController:
             self._workflow_executor.destroy()
             self._workflow_executor = None
 
-        # Kill services forked directly via RPCGuard /fork
-        # (router, data proxies, gateway, and inference servers when applicable)
-        for guard_addr, role, worker_index in reversed(self._forked_services):
-            try:
-                self._kill_forked_service(guard_addr, role, worker_index)
-            except Exception:
-                logger.error(
-                    "Error killing forked service %s/%d: %s",
-                    role,
-                    worker_index,
-                    traceback.format_exc(),
-                )
+        # Kill forked services concurrently
+        if self._forked_services:
+            from areal.infra.utils.concurrent import run_async_task
+
+            run_async_task(
+                self._async_kill_forked_services,
+                list(reversed(self._forked_services)),
+            )
         self._forked_services.clear()
 
-        # RPCGuard's shutdown `finally` block automatically kills all
-        # forked children, so explicit teardown above is best-effort.
-        # Delete all RPCGuard workers via scheduler
         for role in reversed(self._service_roles):
             try:
                 self.scheduler.delete_workers(role=role)
                 logger.info("Workers deleted for role: %s", role)
-            except Exception:
-                logger.error(
-                    "Error deleting workers for role %s: %s",
-                    role,
-                    traceback.format_exc(),
-                )
+            except Exception as exc:
+                logger.debug("Could not delete workers for role %s: %s", role, exc)
 
         self._service_roles.clear()
         self.workers.clear()
@@ -747,8 +732,12 @@ class GatewayInferenceController:
 
     async def _async_set_version(self, version: int) -> None:
         payload = {"version": version}
-        for wid in self._worker_ids.values():
-            await self._async_gateway_http_post(f"/set_version/{wid}", payload)
+        await asyncio.gather(
+            *(
+                self._async_gateway_http_post(f"/set_version/{wid}", payload)
+                for wid in self._worker_ids.values()
+            )
+        )
 
     def get_version(self) -> int:
         """Return the local version (compatible with VersionProvider protocol)."""
@@ -973,7 +962,6 @@ class GatewayInferenceController:
             When ``stream=False`` (default): parsed OpenAI ChatCompletion object.
             When ``stream=True``: async generator yielding ChatCompletionChunk.
         """
-        import aiohttp
 
         stream = kwargs.get("stream", False)
         body: dict[str, Any] = {
@@ -1022,7 +1010,6 @@ class GatewayInferenceController:
         headers: dict[str, str],
     ) -> AsyncGenerator[ChatCompletionChunk, None]:
         """Parse SSE stream from the gateway into ChatCompletionChunk objects."""
-        import aiohttp
 
         timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
         session = aiohttp.ClientSession(timeout=timeout)
@@ -1043,9 +1030,8 @@ class GatewayInferenceController:
                 payload = decoded[len("data: ") :]
                 if payload == "[DONE]":
                     break
-                import json as _json
 
-                chunk_data = _json.loads(payload)
+                chunk_data = json.loads(payload)
                 yield ChatCompletionChunk.model_validate(chunk_data)
 
             await resp.release()
@@ -1077,8 +1063,12 @@ class GatewayInferenceController:
         if worker_id is not None:
             await self._async_gateway_http_post(f"/pause_generation/{worker_id}", {})
         else:
-            for wid in self._worker_ids.values():
-                await self._async_gateway_http_post(f"/pause_generation/{wid}", {})
+            await asyncio.gather(
+                *(
+                    self._async_gateway_http_post(f"/pause_generation/{wid}", {})
+                    for wid in self._worker_ids.values()
+                )
+            )
 
     async def continue_generation(self, worker_id: str | None = None) -> None:
         """Continue generation on a specific worker, or all workers if worker_id is None."""
@@ -1087,8 +1077,12 @@ class GatewayInferenceController:
         if worker_id is not None:
             await self._async_gateway_http_post(f"/continue_generation/{worker_id}", {})
         else:
-            for wid in self._worker_ids.values():
-                await self._async_gateway_http_post(f"/continue_generation/{wid}", {})
+            await asyncio.gather(
+                *(
+                    self._async_gateway_http_post(f"/continue_generation/{wid}", {})
+                    for wid in self._worker_ids.values()
+                )
+            )
 
     # -- Stats -------------------------------------------------------------
 
@@ -1284,76 +1278,117 @@ class GatewayInferenceController:
             return cast(Callable[[dict[str, Any]], bool], func)
         raise TypeError(f"Invalid should_accept_fn type: {type(should_accept_fn)}")
 
-    # -- Internal HTTP helpers ---------------------------------------------
+    # -- Internal HTTP helpers (async) -------------------------------------
 
-    def _fork_on_guard(
+    async def _async_fork_on_guard(
         self,
+        session: Any,
         guard_addr: str,
         role: str,
         worker_index: int,
         raw_cmd: list[str],
         health_path: str = "/health",
     ) -> tuple[str, int]:
-        """Fork a process on a RPCGuard worker via ``/fork`` with ``raw_cmd``.
-
-        Returns ``(host, port)`` of the forked service and records the entry
-        in ``_forked_services`` for cleanup.
-        """
-        import requests
-
-        resp = requests.post(
+        async with session.post(
             f"{guard_addr}/alloc_ports",
             json={"count": 1},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        port_data = resp.json()
-        host = port_data["host"]
-        port = port_data["ports"][0]
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            resp.raise_for_status()
+            alloc_data = await resp.json()
+        host = alloc_data["host"]
+        port = alloc_data["ports"][0]
 
         cmd = list(raw_cmd) + ["--host", host, "--port", str(port)]
 
-        resp = requests.post(
+        async with session.post(
             f"{guard_addr}/fork",
             json={
                 "role": role,
                 "worker_index": worker_index,
                 "raw_cmd": cmd,
             },
-            timeout=30,
-        )
-        resp.raise_for_status()
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            resp.raise_for_status()
 
         self._forked_services.append((guard_addr, role, worker_index))
 
         addr = f"http://{format_hostport(host, port)}"
-        self._wait_for_service(f"{addr}{health_path}", role)
+        await self._async_wait_for_service(session, f"{addr}{health_path}", role)
 
         return host, port
+
+    async def _async_wait_for_service(
+        self,
+        session: Any,
+        url: str,
+        name: str,
+        timeout: float | None = None,
+    ) -> None:
+        timeout_val = timeout or self.config.setup_timeout
+        deadline = time.monotonic() + timeout_val
+        while time.monotonic() < deadline:
+            try:
+                async with session.get(
+                    url, timeout=aiohttp.ClientTimeout(total=2)
+                ) as resp:
+                    if resp.status == 200:
+                        logger.info("%s is ready at %s", name, url)
+                        return
+            except Exception:
+                pass
+            await asyncio.sleep(0.1)
+        raise TimeoutError(
+            f"{name} did not become healthy at {url} within {timeout_val}s"
+        )
+
+    # -- Internal HTTP helpers (sync) --------------------------------------
 
     def _kill_forked_service(
         self, guard_addr: str, role: str, worker_index: int
     ) -> None:
-        import requests
+        from areal.infra.utils.concurrent import run_async_task
 
-        try:
-            resp = requests.post(
-                f"{guard_addr}/kill_forked_worker",
-                json={"role": role, "worker_index": worker_index},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                logger.info("Killed forked service %s/%d", role, worker_index)
-            else:
-                logger.warning(
-                    "Failed to kill forked service %s/%d: %s",
-                    role,
-                    worker_index,
-                    resp.text,
+        run_async_task(
+            self._async_kill_forked_services,
+            [(guard_addr, role, worker_index)],
+        )
+
+    async def _async_kill_forked_services(
+        self, services: list[tuple[str, str, int]]
+    ) -> None:
+        async def _kill_one(
+            session: aiohttp.ClientSession,
+            guard_addr: str,
+            role: str,
+            worker_index: int,
+        ) -> None:
+            try:
+                async with session.post(
+                    f"{guard_addr}/kill_forked_worker",
+                    json={"role": role, "worker_index": worker_index},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status == 200:
+                        logger.info("Killed forked service %s/%d", role, worker_index)
+                    else:
+                        text = await resp.text()
+                        logger.warning(
+                            "Failed to kill forked service %s/%d: %s",
+                            role,
+                            worker_index,
+                            text,
+                        )
+            except Exception as exc:
+                logger.error(
+                    "Error killing forked service %s/%d: %s", role, worker_index, exc
                 )
-        except requests.RequestException as exc:
-            logger.error(
-                "Error killing forked service %s/%d: %s", role, worker_index, exc
+
+        async with aiohttp.ClientSession() as session:
+            await asyncio.gather(
+                *(_kill_one(session, *svc) for svc in services),
+                return_exceptions=True,
             )
 
     def _gateway_http_post(self, endpoint: str, payload: dict[str, Any]) -> None:
@@ -1391,21 +1426,22 @@ class GatewayInferenceController:
         callers (e.g. ``pause_generation()`` / ``continue_generation()``) can
         detect and handle them.
         """
-        import httpx
 
         url = f"{self._gateway_addr}{endpoint}"
+        timeout = aiohttp.ClientTimeout(total=self.config.request_timeout)
         try:
-            async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
-                resp = await client.post(
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
                     url,
                     json=payload,
                     headers={
                         "Authorization": f"Bearer {self.config.openai.admin_api_key}"
                     },
-                )
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"Gateway {endpoint} returned {resp.status_code}: {resp.text}"
-                    )
-        except httpx.HTTPError as exc:
+                ) as resp:
+                    if resp.status >= 400:
+                        text = await resp.text()
+                        raise RuntimeError(
+                            f"Gateway {endpoint} returned {resp.status}: {text}"
+                        )
+        except aiohttp.ClientError as exc:
             raise RuntimeError(f"Failed to POST {endpoint}: {exc}") from exc

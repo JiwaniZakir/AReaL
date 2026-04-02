@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import functools
 import os
+import warnings
 from collections.abc import Callable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 import torch.distributed as dist
-from datasets import Dataset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from areal.api import (
@@ -33,6 +33,7 @@ from areal.api.cli_args import (
     ValidDatasetConfig,
     vLLMConfig,
 )
+from areal.dataset import get_custom_dataset
 from areal.engine import RemoteSGLangEngine, RemotevLLMEngine
 from areal.infra import (
     LocalScheduler,
@@ -41,6 +42,8 @@ from areal.infra import (
     SlurmScheduler,
     current_platform,
 )
+from areal.infra.data_service import DataController, DatasetHandle
+from areal.infra.data_service.controller.config import DataServiceConfig
 from areal.utils import logging, perf_tracer, seeding, stats_tracker
 from areal.utils.dataloader import create_dataloader
 from areal.utils.environ import is_single_controller
@@ -93,12 +96,15 @@ class _EmptyDataLoader:
 
 
 class PPOTrainer:
-    def __init__(
-        self,
-        config: PPOConfig,
-        train_dataset: Dataset | None = None,
-        valid_dataset: Dataset | None = None,
-    ):
+    def __init__(self, config: PPOConfig, **kwargs: Any):
+        if kwargs:
+            removed = ", ".join(kwargs.keys())
+            warnings.warn(
+                f"Passing {removed} to PPOTrainer() is deprecated. "
+                f"Dataset loading is now handled internally by the DataController.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         rank = int(os.getenv("RANK", "0"))
         if is_single_controller():
             # Set up file logging for controller process
@@ -111,6 +117,7 @@ class PPOTrainer:
         self.scheduler = None
         if is_single_controller():
             self.scheduler = self._init_scheduler()
+        self.data_controller: DataController | None = None
 
         # Set seed.
         seeding.set_random_seed(config.seed, key=f"trainer{rank}")
@@ -126,6 +133,77 @@ class PPOTrainer:
 
         self._amend_xccl_weight_update_envvar()
 
+        openai_cfg = config.rollout.openai
+        self._online_mode = openai_cfg is not None and openai_cfg.mode == "online"
+        steps_per_epoch: int | None = None
+
+        if self._online_mode and config.valid_dataset is not None:
+            raise ValueError(
+                "valid_dataset must not be set when using online RL mode "
+                "(openai.mode='online'). Online mode does not support "
+                "validation datasets."
+            )
+
+        train_dataset = None
+        self.train_dataloader: StatefulDataLoader | DatasetHandle | _EmptyDataLoader
+
+        if is_single_controller():
+            if self._online_mode:
+                if config.total_train_steps is None:
+                    raise ValueError(
+                        "total_train_steps must be set for online mode. "
+                        "Both total_train_epochs and total_train_steps are needed "
+                        "to compute steps_per_epoch."
+                    )
+                steps_per_epoch = config.total_train_steps // config.total_train_epochs
+                if steps_per_epoch < 1:
+                    raise ValueError(
+                        f"total_train_steps ({config.total_train_steps}) must be >= "
+                        f"total_train_epochs ({config.total_train_epochs}) so that "
+                        f"steps_per_epoch >= 1."
+                    )
+                ft_spec = FinetuneSpec(
+                    total_train_epochs=config.total_train_epochs,
+                    dataset_size=steps_per_epoch * config.train_dataset.batch_size,
+                    train_batch_size=config.train_dataset.batch_size,
+                )
+            else:
+                ds_cfg = DataServiceConfig.from_dataset_config(config.train_dataset)
+                assert self.scheduler is not None
+                controller = DataController(ds_cfg, self.scheduler)
+                controller.initialize(role="data", dp_size=ds_cfg.num_workers)
+                self.data_controller = controller
+
+                train_handle = controller.register_dataset(
+                    dataset_id=f"{config.experiment_name}_{config.trial_name}_train",
+                    dataset_path=config.train_dataset.path,
+                    dataset_type=config.train_dataset.type,
+                    dataset_kwargs=config.train_dataset.dataset_kwargs,
+                    tokenizer_or_processor_path=config.tokenizer_path,
+                    batch_size=config.train_dataset.batch_size,
+                    split=config.train_dataset.split,
+                    seed=config.seed,
+                    drop_last=config.train_dataset.drop_last,
+                    experiment_name=config.experiment_name,
+                    trial_name=config.trial_name,
+                    fileroot=config.cluster.fileroot,
+                )
+                ft_spec = FinetuneSpec(
+                    total_train_epochs=config.total_train_epochs,
+                    dataset_size=train_handle.dataset_size,
+                    train_batch_size=config.train_dataset.batch_size,
+                )
+                self.train_dataloader = train_handle
+        else:
+            train_dataset = self._load_dataset(
+                config.train_dataset, split=config.train_dataset.split
+            )
+            ft_spec = FinetuneSpec(
+                total_train_epochs=config.total_train_epochs,
+                dataset_size=len(train_dataset),
+                train_batch_size=config.train_dataset.batch_size,
+            )
+
         # Create models: actor, critic, ref — each with its own allocation.
         self.actor = self._create_train_engine(config.actor, self.actor_alloc)
         self.critic = None
@@ -139,53 +217,8 @@ class PPOTrainer:
             ref_alloc = ModelAllocation.from_str(config.ref.backend, name="ref")
             self.ref = self._create_train_engine(config.ref, ref_alloc)
 
-        # Create dataloaders
-        self.train_dataset = train_dataset
-        self.valid_dataset = valid_dataset
-        if train_dataset is None:
-            # Online mode: require total_train_steps to compute steps_per_epoch.
-            # Without this, __len__()=1 causes every step to be treated as an
-            # epoch boundary, making Saver/RecoverHandler fire every step and
-            # corrupting the LR schedule.
-            if config.total_train_steps is None:
-                raise ValueError(
-                    "total_train_steps must be set for online mode "
-                    "(train_dataset is None). Both total_train_epochs and "
-                    "total_train_steps are needed to compute steps_per_epoch."
-                )
-            steps_per_epoch = config.total_train_steps // config.total_train_epochs
-            if steps_per_epoch < 1:
-                raise ValueError(
-                    f"total_train_steps ({config.total_train_steps}) must be >= "
-                    f"total_train_epochs ({config.total_train_epochs}) so that "
-                    f"steps_per_epoch >= 1."
-                )
-            self.train_dataloader = _EmptyDataLoader(
-                batch_size=config.train_dataset.batch_size,
-                steps_per_epoch=steps_per_epoch,
-            )
-        else:
-            self.train_dataloader = self._create_dataloader(
-                train_dataset,
-                dataset_config=self.config.train_dataset,
-                rank=self.actor.data_parallel_rank,
-                world_size=self.actor.data_parallel_world_size,
-            )
-        self.valid_dataloader = None
-        if self.config.valid_dataset is not None and valid_dataset is not None:
-            self.valid_dataloader = self._create_dataloader(
-                valid_dataset,
-                dataset_config=self.config.valid_dataset,
-                rank=self.actor.data_parallel_rank,
-                world_size=self.actor.data_parallel_world_size,
-            )
-
-        ft_spec = FinetuneSpec(
-            total_train_epochs=config.total_train_epochs,
-            dataset_size=len(self.train_dataloader) * config.train_dataset.batch_size,
-            train_batch_size=config.train_dataset.batch_size,
-        )
-
+        # Initialize engines first — the scheduler must know about roles
+        # before the data controller can colocate with them.
         engine_init_kwargs = {"addr": None, "ft_spec": ft_spec}
         self.actor.initialize(**engine_init_kwargs, role="actor")
         if self.critic is not None:
@@ -208,17 +241,58 @@ class PPOTrainer:
         self.rollout = self._init_rollout(
             config.rollout, is_eval=False, lora_path=initial_lora_path
         )
-        # Online mode detection: skip eval rollout for efficiency.
-        openai_cfg = config.rollout.openai
-        self._online_mode = train_dataset is None or (
-            openai_cfg is not None and openai_cfg.mode == "online"
-        )
 
         self.eval_rollout = None
         if not self._online_mode:
             self.eval_rollout = self._init_rollout(
                 config.rollout, is_eval=True, lora_path=initial_lora_path
             )
+
+        # Create dataloaders (data service requires target roles to be initialized)
+        if is_single_controller():
+            if self._online_mode:
+                assert steps_per_epoch is not None
+                self.train_dataloader = _EmptyDataLoader(
+                    batch_size=config.train_dataset.batch_size,
+                    steps_per_epoch=steps_per_epoch,
+                )
+        else:
+            self.train_dataloader = self._create_dataloader(
+                train_dataset,
+                dataset_config=self.config.train_dataset,
+                rank=self.actor.data_parallel_rank,
+                world_size=self.actor.data_parallel_world_size,
+            )
+
+        self.valid_dataloader: StatefulDataLoader | DatasetHandle | None = None
+        if self.config.valid_dataset is not None:
+            if is_single_controller():
+                assert self.data_controller is not None
+                controller = self.data_controller
+                self.valid_dataloader = controller.register_dataset(
+                    dataset_id=f"{config.experiment_name}_{config.trial_name}_valid",
+                    dataset_path=self.config.valid_dataset.path,
+                    dataset_type=self.config.valid_dataset.type,
+                    dataset_kwargs=self.config.valid_dataset.dataset_kwargs,
+                    tokenizer_or_processor_path=self.config.tokenizer_path,
+                    batch_size=self.config.valid_dataset.batch_size,
+                    split=self.config.valid_dataset.split,
+                    seed=self.config.seed,
+                    drop_last=self.config.valid_dataset.drop_last,
+                    experiment_name=self.config.experiment_name,
+                    trial_name=self.config.trial_name,
+                    fileroot=self.config.cluster.fileroot,
+                )
+            else:
+                valid_dataset = self._load_dataset(
+                    self.config.valid_dataset, split=self.config.valid_dataset.split
+                )
+                self.valid_dataloader = self._create_dataloader(
+                    valid_dataset,
+                    dataset_config=self.config.valid_dataset,
+                    rank=self.actor.data_parallel_rank,
+                    world_size=self.actor.data_parallel_world_size,
+                )
 
         # Proxy worker initialization (lazy, for AgentWorkflow support)
         self._proxy_started = False
@@ -526,6 +600,8 @@ class PPOTrainer:
                 # Since all RTensor objects are affiliated IPs,
                 # calling `clear_batches` once should be sufficient.
                 self.actor.clear_batches(rollout_batch, adv_batch)
+                if self.data_controller is not None:
+                    self.data_controller.clear_batches()
 
             with perf_tracer.trace_scope(
                 "train.log_stats",
@@ -543,6 +619,8 @@ class PPOTrainer:
 
     def close(self):
         self.saver.finalize()
+        if hasattr(self, "data_controller") and self.data_controller is not None:
+            self.data_controller.destroy()
         self.stats_logger.close()
         if self.eval_rollout is not None:
             self.eval_rollout.destroy()
@@ -597,7 +675,7 @@ class PPOTrainer:
 
     def _create_dataloader(
         self,
-        dataset: Dataset,
+        dataset,
         dataset_config: TrainDatasetConfig | ValidDatasetConfig,
         rank: int,
         world_size: int,
@@ -607,6 +685,14 @@ class PPOTrainer:
             rank=rank,
             world_size=world_size,
             dataset_config=dataset_config,
+        )
+
+    def _load_dataset(self, dataset_config, split: str):
+        return get_custom_dataset(
+            split=split,
+            dataset_config=dataset_config,
+            tokenizer=self.tokenizer,
+            processor=self.processor,
         )
 
     def _amend_xccl_weight_update_envvar(self):
