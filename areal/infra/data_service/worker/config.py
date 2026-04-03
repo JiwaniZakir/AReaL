@@ -9,6 +9,7 @@ class DataWorkerConfig:
     port: int = 0
     rank: int = 0
     world_size: int = 1
+    prefetch_batches: int = 2
     dataloader_num_workers: int = 4
     experiment_name: str = ""
     trial_name: str = ""

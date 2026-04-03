@@ -83,6 +83,7 @@ class TestDataServiceConfig:
         svc_cfg = DataServiceConfig.from_dataset_config(ds_cfg)
 
         assert svc_cfg.num_workers >= 1
+        assert svc_cfg.prefetch_batches == ds_cfg.prefetch_batches
         assert svc_cfg.scheduling_strategy.type == "separation"
 
     def test_from_dataset_config_custom_workers(self):
@@ -104,6 +105,13 @@ class TestDataServiceConfig:
 
         ds_cfg = TrainDatasetConfig(path="dummy", type="sft")
         assert ds_cfg.scheduling_spec is not None
+
+    def test_dataset_config_has_prefetch_batches(self):
+        from areal.api.cli_args import TrainDatasetConfig
+
+        ds_cfg = TrainDatasetConfig(path="dummy", type="sft", prefetch_batches=5)
+        svc_cfg = DataServiceConfig.from_dataset_config(ds_cfg)
+        assert svc_cfg.prefetch_batches == 5
 
 
 class TestTrainerDataServicePath:

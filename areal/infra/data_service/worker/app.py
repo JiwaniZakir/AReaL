@@ -1,4 +1,4 @@
-"""DataWorker FastAPI app with per-dataset locking."""
+"""DataWorker FastAPI app with per-dataset prefetch and locking."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from areal.infra.data_service.types import (
     WorkerUnloadDatasetRequest,
 )
 from areal.infra.data_service.worker.config import DataWorkerConfig
+from areal.infra.data_service.worker.prefetch import PrefetchBuffer
 from areal.infra.rpc.serialization import serialize_value
 from areal.utils import logging, seeding
 from areal.utils.dataloader import EvalDistributedSampler
@@ -46,6 +47,7 @@ class _DatasetState:
     epoch: int
     exhausted: bool
     seed: int
+    prefetch: PrefetchBuffer
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -59,6 +61,8 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
         try:
             yield
         finally:
+            for state in datasets.values():
+                state.prefetch.stop()
             datasets.clear()
 
     app = FastAPI(title="AReaL Data Worker", lifespan=lifespan)
@@ -131,6 +135,9 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
         )
         data_iter = iter(dataloader)
 
+        prefetch = PrefetchBuffer(capacity=config.prefetch_batches)
+        prefetch.start(data_iter, body.dataset_id)
+
         datasets[body.dataset_id] = _DatasetState(
             dataset_id=body.dataset_id,
             dataloader=dataloader,
@@ -139,6 +146,7 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
             epoch=0,
             exhausted=False,
             seed=body.seed,
+            prefetch=prefetch,
         )
 
         return {
@@ -151,6 +159,7 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
     async def unload_dataset(body: WorkerUnloadDatasetRequest):
         state = _require_dataset(body.dataset_id)
         async with state.lock:
+            state.prefetch.stop()
             del datasets[body.dataset_id]
         return {"status": "ok"}
 
@@ -162,9 +171,8 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
             for request_id in body.request_ids:
                 data: Any = None
                 if not state.exhausted:
-                    try:
-                        batch = await asyncio.to_thread(next, state.data_iter)
-                    except StopIteration:
+                    batch = await state.prefetch.get()
+                    if batch is None:
                         state.exhausted = True
                     else:
                         data = serialize_value(batch)
@@ -182,18 +190,23 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
     async def reset_epoch(body: WorkerEpochResetRequest):
         state = _require_dataset(body.dataset_id)
         async with state.lock:
+            state.prefetch.stop()
+
             seeding.set_random_seed(state.seed, key=f"data_worker_{config.rank}")
             state.epoch = body.epoch
             state.exhausted = False
             if state.sampler is not None:
                 state.sampler.set_epoch(body.epoch)
             state.data_iter = iter(state.dataloader)
+            state.prefetch.start(state.data_iter, state.dataset_id)
         return {"status": "ok", "epoch": state.epoch}
 
     @app.post("/state/save")
     async def save_state(body: WorkerStateSaveRequest):
         state = _require_dataset(body.dataset_id)
         async with state.lock:
+            state.prefetch.stop()
+
             save_dir = Path(body.path)
             save_dir.mkdir(parents=True, exist_ok=True)
             save_path = save_dir / f"worker_{config.rank}.pkl"
@@ -201,12 +214,17 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
             with save_path.open("wb") as f:
                 pickle.dump(state.dataloader.state_dict(), f)
 
+            state.data_iter = iter(state.dataloader)
+            state.prefetch.start(state.data_iter, state.dataset_id)
+
         return {"status": "ok", "path": str(save_path)}
 
     @app.post("/state/load")
     async def load_state(body: WorkerStateLoadRequest):
         state = _require_dataset(body.dataset_id)
         async with state.lock:
+            state.prefetch.stop()
+
             load_path = Path(body.path) / f"worker_{config.rank}.pkl"
             if not load_path.exists():
                 raise HTTPException(
@@ -220,6 +238,7 @@ def create_worker_app(config: DataWorkerConfig) -> FastAPI:
 
             state.exhausted = False
             state.data_iter = iter(state.dataloader)
+            state.prefetch.start(state.data_iter, state.dataset_id)
 
         return {"status": "ok", "path": str(load_path)}
 

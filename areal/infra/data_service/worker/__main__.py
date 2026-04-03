@@ -12,6 +12,7 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--rank", type=int, default=0)
     parser.add_argument("--world-size", type=int, default=1)
+    parser.add_argument("--prefetch-batches", type=int, default=2)
     parser.add_argument("--dataloader-num-workers", type=int, default=4)
     parser.add_argument("--experiment-name", type=str, default="")
     parser.add_argument("--trial-name", type=str, default="")
@@ -28,6 +29,7 @@ def main():
         port=args.port,
         rank=args.rank,
         world_size=args.world_size,
+        prefetch_batches=args.prefetch_batches,
         dataloader_num_workers=args.dataloader_num_workers,
         experiment_name=args.experiment_name,
         trial_name=args.trial_name,

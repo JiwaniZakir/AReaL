@@ -79,6 +79,7 @@ class TestDataServiceConfig:
         cfg = DataServiceConfig()
 
         assert cfg.num_workers == 1
+        assert cfg.prefetch_batches == 2
         assert cfg.setup_timeout == 120.0
         assert cfg.routing_strategy == "round_robin"
         assert isinstance(cfg.scheduling_strategy, SchedulingStrategy)
@@ -87,11 +88,13 @@ class TestDataServiceConfig:
     def test_custom_values(self):
         cfg = DataServiceConfig(
             num_workers=8,
+            prefetch_batches=5,
             setup_timeout=300.0,
             routing_strategy="sticky",
         )
 
         assert cfg.num_workers == 8
+        assert cfg.prefetch_batches == 5
         assert cfg.setup_timeout == 300.0
         assert cfg.routing_strategy == "sticky"
 

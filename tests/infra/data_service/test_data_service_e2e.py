@@ -143,6 +143,7 @@ def data_service_stack(tmp_path_factory: pytest.TempPathFactory):
             rank=0,
             world_size=1,
             dataloader_num_workers=0,
+            prefetch_batches=2,
         )
     )
     servers.append(_start_uvicorn(worker_app, "127.0.0.1", worker_port))

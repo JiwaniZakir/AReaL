@@ -2242,6 +2242,12 @@ class _DatasetConfig:
     num_workers: int | None = field(
         default=None, metadata={"help": "Number of worker processes for data loading"}
     )
+    prefetch_batches: int = field(
+        default=2,
+        metadata={
+            "help": "Prefetch buffer capacity per dataset. Only used by data service."
+        },
+    )
     scheduling_spec: SchedulingSpec | None = field(
         default_factory=lambda: SchedulingSpec(
             cpu=1, gpu=0, mem=10, cmd="python3 -m areal.infra.rpc.guard"

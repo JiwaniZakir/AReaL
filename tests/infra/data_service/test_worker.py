@@ -23,6 +23,7 @@ def config() -> DataWorkerConfig:
         rank=0,
         world_size=1,
         dataloader_num_workers=0,
+        prefetch_batches=2,
     )
 
 

@@ -159,6 +159,7 @@ class _DataServiceStack:
                     rank=rank,
                     world_size=self.num_workers,
                     dataloader_num_workers=0,
+                    prefetch_batches=2,
                 )
             )
             server, _ = _start_uvicorn(app, host, port)

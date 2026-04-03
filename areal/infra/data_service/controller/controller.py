@@ -128,6 +128,8 @@ class DataController:
                             str(rank),
                             "--world-size",
                             str(dp_size),
+                            "--prefetch-batches",
+                            str(cfg.prefetch_batches),
                         ],
                     )
                     for rank in range(dp_size)

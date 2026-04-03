@@ -14,7 +14,7 @@ class DataServiceConfig:
     """
 
     num_workers: int = 1
-
+    prefetch_batches: int = 2
     scheduling_spec: SchedulingSpec = field(
         default_factory=lambda: SchedulingSpec(
             cpu=1, gpu=0, mem=10, cmd="python3 -m areal.infra.rpc.guard"
@@ -32,6 +32,7 @@ class DataServiceConfig:
         """Build from a ``_DatasetConfig`` instance."""
         return DataServiceConfig(
             num_workers=max(1, dataset_config.num_workers or 1),
+            prefetch_batches=dataset_config.prefetch_batches,
             scheduling_spec=dataset_config.scheduling_spec
             or SchedulingSpec(
                 cpu=1, gpu=0, mem=10, cmd="python3 -m areal.infra.rpc.guard"
