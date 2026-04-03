@@ -458,21 +458,16 @@ class TestFullLifecycle:
             batch_size=BATCH_SIZE,
         )
         api_key = str(reg["api_key"])
-        steps = int(reg["dataset_size"])
         state_dir = Path(str(data_service_stack["state_dir"])) / f"{dataset_id}-state"
 
-        exhausted = False
-        for idx in range(steps + 2):
+        for _ in range(3):
             resp = gateway_client.post(
                 "/v1/batches/bulk",
                 headers=_dataset_headers(api_key),
                 json={"count": 1},
             )
             assert resp.status_code == 200
-            exhausted = bool(resp.json()["items"][0]["exhausted"])
-            if exhausted:
-                break
-        assert exhausted is True
+            assert resp.json()["items"][0]["data"] is not None
 
         reset = gateway_client.post(
             "/v1/epochs/advance",

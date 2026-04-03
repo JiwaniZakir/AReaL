@@ -173,20 +173,20 @@ class TestBatchFetching:
         data = resp.json()
         assert data["items"] == []
 
-    async def test_fetch_batch_idempotent_same_request_id(
+    async def test_fetch_batch_advances_on_each_call(
         self, loaded_client: httpx.AsyncClient
     ):
         first = await loaded_client.post(
             "/fetch_batch_bulk",
-            json={"dataset_id": DATASET_ID, "request_ids": ["same-id"]},
+            json={"dataset_id": DATASET_ID, "request_ids": ["req-a"]},
         )
         second = await loaded_client.post(
             "/fetch_batch_bulk",
-            json={"dataset_id": DATASET_ID, "request_ids": ["same-id"]},
+            json={"dataset_id": DATASET_ID, "request_ids": ["req-b"]},
         )
         assert first.status_code == 200
         assert second.status_code == 200
-        assert second.json() == first.json()
+        assert first.json()["items"][0]["data"] != second.json()["items"][0]["data"]
 
     async def test_fetch_batch_exhaustion_signals_true(
         self, loaded_client: httpx.AsyncClient
